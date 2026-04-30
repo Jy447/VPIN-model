@@ -1,0 +1,26 @@
+# Build artifacts
+code/build/
+*.o
+*.obj
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Extracted LOBSTER CSVs (re-extract from the .zip files)
+data/lobster_AAPL/
+data/lobster_AMZN/
+data/lobster_GOOG/
+data/lobster_INTC/
+data/lobster_MSFT/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Editor
+.vscode/
+.idea/
+*.swp
+*.swo
