@@ -36,6 +36,7 @@ import bisect
 import csv
 import math
 import statistics
+from collections import deque
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -43,15 +44,21 @@ from pathlib import Path
 @dataclass
 class Params:
     gamma: float = 2.0
-    sigma: float = 0.5          # in price-units per sqrt(sec)
+    sigma: float = 0.5
     k: float = 0.5
-    horizon_sec: float = 23400.0  # 6.5h US session
+    horizon_sec: float = 23400.0
     max_inv: float = 50.0
-    quote_size: float = 100.0   # shares
+    quote_size: float = 100.0
     fee_bp: float = 0.3
     rebate_bp: float = 0.2
     queue_model: bool = True
     as_window_sec: float = 30.0
+    # Improvements
+    use_microprice: bool = True
+    obi_threshold: float = 0.30          # skip side when |OBI| exceeds this
+    vpin_kill: float = 1.0               # 1.0 = effectively off
+    vpin_bucket_shares: float = 30000.0
+    vpin_window: int = 50
 
 
 @dataclass
@@ -113,9 +120,19 @@ def run(msg_path: Path, book_path: Path, p: Params):
     n_pulled = 0
     n_buy_fills = 0
     n_sell_fills = 0
+    n_obi_block_bid = 0
+    n_obi_block_ask = 0
+    n_vpin_kill = 0
     t0 = None
     mid_open = None
     mid_last = None
+
+    # VPIN state (computed inline from trade events)
+    vpin_window = deque(maxlen=p.vpin_window)
+    vpin_cur_buy = 0.0
+    vpin_cur_sell = 0.0
+    vpin_cur_total = 0.0
+    current_vpin = 0.0
 
     for t_sec, evt, size, px, d, bid_px, bid_sz, ask_px, ask_sz in iter_lobster(msg_path, book_path):
         if t0 is None:
@@ -130,9 +147,27 @@ def run(msg_path: Path, book_path: Path, p: Params):
         ts_list.append(t_sec)
         mid_list.append(mid)
 
+        # ---- Compute features used by the IMPROVED quoter ----
+        total_top = bid_sz + ask_sz
+        obi = ((bid_sz - ask_sz) / total_top) if total_top > 0 else 0.0
+        microprice = ((bid_px * ask_sz + ask_px * bid_sz) / total_top) if total_top > 0 else mid
+
         # ---- 1) Fill check on trade events using PREVIOUSLY standing quotes ----
         if evt in (4, 5):
             aggressor_buy = (d == -1)
+            # Update inline VPIN state.
+            if aggressor_buy:
+                vpin_cur_buy += size
+            else:
+                vpin_cur_sell += size
+            vpin_cur_total += size
+            if vpin_cur_total >= p.vpin_bucket_shares:
+                imb = abs(vpin_cur_buy - vpin_cur_sell) / vpin_cur_total
+                vpin_window.append(imb)
+                current_vpin = sum(vpin_window) / len(vpin_window)
+                vpin_cur_buy = 0.0
+                vpin_cur_sell = 0.0
+                vpin_cur_total = 0.0
             fee_rate = p.fee_bp * 1e-4
             rebate_rate = p.rebate_bp * 1e-4
 
@@ -174,28 +209,34 @@ def run(msg_path: Path, book_path: Path, p: Params):
         tau = rem / p.horizon_sec
         sig2 = p.sigma * p.sigma
 
-        # AS2008 reservation price (where we think fair value is).
-        r = mid - inv * p.gamma * sig2 * tau
+        # AS2008 reservation price — anchored at MICROPRICE (Stoikov 2018) when enabled.
+        anchor = microprice if p.use_microprice else mid
+        r = anchor - inv * p.gamma * sig2 * tau
 
-        # Always quote AT the touch (passive MM). AS2008 governs side selection
-        # and inventory skew — not the quote price itself, since the venue's
-        # touch is usually tighter than AS's δ on liquid names.
         bid = bid_px
         ask = ask_px
 
-        # Side suppression by inventory skew: if very long, only quote ask;
-        # if very short, only quote bid.
         side_long  = (inv >  0.5 * p.max_inv)
         side_short = (inv < -0.5 * p.max_inv)
 
-        # Side suppression by mispricing: if r > ask_px, market is too cheap
-        # to sell into → don't quote ask. If r < bid_px, too expensive to buy
-        # → don't quote bid.
-        mispriced_up   = (r > ask_px)   # fair value above current ask
-        mispriced_down = (r < bid_px)   # fair value below current bid
+        mispriced_up   = (r > ask_px)
+        mispriced_down = (r < bid_px)
 
-        post_bid = (inv <  p.max_inv) and not side_long  and not mispriced_down
-        post_ask = (inv > -p.max_inv) and not side_short and not mispriced_up
+        # OBI side gating: bid-heavy book (OBI > thr) ⇒ next tick likely up
+        # ⇒ skip ASK (we'd sell into a rising market). Ask-heavy ⇒ skip BID.
+        obi_block_bid = (obi < -p.obi_threshold)
+        obi_block_ask = (obi >  p.obi_threshold)
+        if obi_block_bid: n_obi_block_bid += 1
+        if obi_block_ask: n_obi_block_ask += 1
+
+        # VPIN kill switch — pull both sides above threshold.
+        vpin_kill = (current_vpin >= p.vpin_kill)
+        if vpin_kill: n_vpin_kill += 1
+
+        post_bid = ((inv <  p.max_inv) and not side_long  and not mispriced_down
+                    and not obi_block_bid and not vpin_kill)
+        post_ask = ((inv > -p.max_inv) and not side_short and not mispriced_up
+                    and not obi_block_ask and not vpin_kill)
         active = post_bid or post_ask
         if active:
             n_quoted += 1
@@ -302,6 +343,8 @@ def run(msg_path: Path, book_path: Path, p: Params):
     print(f"events:           {len(ts_list):,}")
     print(f"mid:              ${mid_open:.4f} -> ${mid_last:.4f}  ({(mid_last/mid_open-1)*100:+.3f}%)")
     print(f"quote-active %:   {100*n_quoted/(n_quoted+n_pulled):.1f}%")
+    print(f"obi blocks:       bid={n_obi_block_bid:,}  ask={n_obi_block_ask:,}    "
+          f"vpin kills: {n_vpin_kill:,}    final VPIN: {current_vpin:.3f}")
     print(f"buy/sell fills:   {n_buy_fills:,} / {n_sell_fills:,}    total {len(fills):,}")
     print(f"final inventory:  {inv:+.2f} shares")
     print(f"final cash:       ${cash:+,.2f}")
@@ -348,6 +391,13 @@ def main() -> None:
     ap.add_argument("--rebate-bp", type=float, default=0.2)
     ap.add_argument("--as-window-sec", type=float, default=30.0)
     ap.add_argument("--queue-model", choices=["on", "off"], default="on")
+    ap.add_argument("--use-microprice", choices=["on", "off"], default="on")
+    ap.add_argument("--obi-threshold", type=float, default=0.30,
+                    help="block bid when OBI < -thr; block ask when OBI > +thr. 1.0 = off")
+    ap.add_argument("--vpin-kill", type=float, default=1.0,
+                    help="pull both sides when VPIN >= this. 1.0 = off")
+    ap.add_argument("--vpin-bucket-shares", type=float, default=30000.0)
+    ap.add_argument("--vpin-window", type=int, default=50)
     args = ap.parse_args()
 
     p = Params(
@@ -356,6 +406,11 @@ def main() -> None:
         fee_bp=args.fee_bp, rebate_bp=args.rebate_bp,
         queue_model=(args.queue_model == "on"),
         as_window_sec=args.as_window_sec,
+        use_microprice=(args.use_microprice == "on"),
+        obi_threshold=args.obi_threshold,
+        vpin_kill=args.vpin_kill,
+        vpin_bucket_shares=args.vpin_bucket_shares,
+        vpin_window=args.vpin_window,
     )
     run(args.msg, args.book, p)
 
