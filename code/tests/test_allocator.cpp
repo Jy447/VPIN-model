@@ -2,9 +2,18 @@
 #include "../include/spsc_ring.hpp"
 #include <cassert>
 #include <cstdio>
+#include <memory>
 #include <thread>
 
 using namespace vpin;
+
+// Smaller iteration count under sanitizer builds so the threaded SPSC test
+// completes in reasonable wall time (ASan / TSan add 5-20× slowdown).
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+constexpr int kThreadedIterCount = 5'000;
+#else
+constexpr int kThreadedIterCount = 100'000;
+#endif
 
 static int passed = 0, failed = 0;
 #define EXPECT(cond) do { \
@@ -38,7 +47,7 @@ static void test_spsc_basic() {
     EXPECT(r.try_push(100));            // capacity reached at 8
     EXPECT(!r.try_push(999));           // full
 
-    int v;
+    int v = 0;
     for (int i = 0; i < 8; ++i) {
         EXPECT(r.try_pop(v));
         EXPECT(v == (i < 7 ? i : 100));
@@ -47,16 +56,18 @@ static void test_spsc_basic() {
 }
 
 static void test_spsc_threaded() {
-    SpscRing<int, 1024> r;
-    constexpr int N = 100'000;
+    // Heap-allocate the ring so the cache-line-aligned atomics + array don't
+    // interact poorly with stack alignment under -O1 -fsanitize builds.
+    auto r = std::make_unique<SpscRing<int, 1024>>();
+    const int N = kThreadedIterCount;
     std::thread prod([&]{
         for (int i = 0; i < N; ++i) {
-            while (!r.try_push(i)) std::this_thread::yield();
+            while (!r->try_push(i)) std::this_thread::yield();
         }
     });
-    int last = -1, count = 0, v;
+    int last = -1, count = 0, v = 0;
     while (count < N) {
-        if (r.try_pop(v)) {
+        if (r->try_pop(v)) {
             EXPECT(v == last + 1);
             last = v;
             ++count;
@@ -77,10 +88,12 @@ void run_alloc_tests() {
 
 extern void run_book_tests();
 extern void run_feature_tests();
+extern void run_concurrent_tests();
 
 int main() {
     run_alloc_tests();
     run_book_tests();
     run_feature_tests();
+    run_concurrent_tests();
     return 0;
 }

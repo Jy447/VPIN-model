@@ -13,6 +13,7 @@ namespace vpin {
 #ifdef __cpp_lib_hardware_interference_size
 inline constexpr std::size_t kCacheLine = std::hardware_destructive_interference_size;
 #else
+// A compile-time constant is a value that is determined at compile time.
 inline constexpr std::size_t kCacheLine = 64;
 #endif
 

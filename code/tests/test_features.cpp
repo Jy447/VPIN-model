@@ -26,13 +26,20 @@ static void test_microprice_obi() {
     EXPECT(s.microprice > s.mid);   // tilts toward ask
     EXPECT(s.obi > 0.9);            // strong bid pressure
 
-    // Symmetric → microprice == mid.
+    // Symmetric book.
+    //   first-order microprice: == mid exactly (size weights cancel)
+    //   Stoikov table:          ~mid; the offline-fit adjustment is tiny
+    //                           but data-dependent, so allow up to a few ticks
     OrderBook book2;
     FeatureEngine f2{0.01};
     book2.apply(Side::Bid, 10000, 500);
     book2.apply(Side::Ask, 10002, 500);
     auto s2 = f2.on_book_update(book2, 1);
+#if VPIN_HAVE_STOIKOV_TABLE
+    EXPECT_NEAR(s2.microprice, s2.mid, 0.05);   // ≤ ~5 ticks for AAPL-fit table
+#else
     EXPECT_NEAR(s2.microprice, s2.mid, 1e-9);
+#endif
     EXPECT_NEAR(s2.obi, 0.0, 1e-9);
 }
 

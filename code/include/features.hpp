@@ -3,14 +3,47 @@
 #include <cmath>
 #include <cstdint>
 
+// Compile in the offline-built Stoikov 2018 microprice table only if it has
+// been generated.  Run `python3 microprice_offline.py ... --out-header
+// include/microprice_table.hpp` to produce it; absence falls back to the
+// first-order weighted-mid form.
+#if __has_include("microprice_table.hpp")
+#  include "microprice_table.hpp"
+#  define VPIN_HAVE_STOIKOV_TABLE 1
+#else
+#  define VPIN_HAVE_STOIKOV_TABLE 0
+#endif
+
 // Feature engine — recomputed on every book event in the hot path.
-//   - microprice (size-weighted, inverted weights — Stoikov 2018 first-order form)
+//   - microprice (Stoikov 2018: martingale Markov-chain table when available,
+//                 else first-order weighted-mid fallback)
 //   - OBI top-of-book (Cont-Stoikov-Talreja 2010)
 //   - OFI running sum (Cont-Kukanov-Stoikov 2014)
 //   - EWMA trade rate (event-clock proxy, Ane-Geman 2000)
 //   - rolling spread variance (spread-vol indicator)
 
 namespace vpin {
+
+#if VPIN_HAVE_STOIKOV_TABLE
+// Pure-function lookup of the offline Stoikov adjustment.  Returns the
+// expected drift of the mid (in price units) until the next absorbing move,
+// conditional on the current (spread, imbalance) state.  Add to mid to get
+// the microprice.
+inline double stoikov_microprice_adjust(std::int64_t spread_ticks,
+                                        double bid_q, double ask_q) noexcept {
+    const auto sp = static_cast<std::size_t>(
+        std::min<std::int64_t>(static_cast<std::int64_t>(kMicropriceSpreadStates) - 1,
+                               std::max<std::int64_t>(0, spread_ticks - 1)));
+    const double total = bid_q + ask_q;
+    std::size_t imb = kMicropriceImbBuckets / 2;
+    if (total > 0.0) {
+        const double frac = bid_q / total;
+        imb = std::min<std::size_t>(kMicropriceImbBuckets - 1,
+                                    static_cast<std::size_t>(frac * kMicropriceImbBuckets));
+    }
+    return kMicropriceAdjust[sp * kMicropriceImbBuckets + imb];
+}
+#endif
 
 struct Snapshot {
     double mid{0.0};
@@ -45,9 +78,14 @@ public:
         const double total = bid_q + ask_q;
 
         s.mid          = 0.5 * (bid_p + ask_p);
-        s.microprice   = (bid_p * ask_q + ask_p * bid_q) / total;
-        s.obi          = (bid_q - ask_q) / total;
         s.spread_ticks = static_cast<double>(a.price_ticks - b.price_ticks);
+#if VPIN_HAVE_STOIKOV_TABLE
+        s.microprice   = s.mid + stoikov_microprice_adjust(
+            static_cast<std::int64_t>(s.spread_ticks), bid_q, ask_q) * tick_size_;
+#else
+        s.microprice   = (bid_p * ask_q + ask_p * bid_q) / total;
+#endif
+        s.obi          = (bid_q - ask_q) / total;
 
         // Cont-Kukanov-Stoikov OFI: signed change at top.
         if (have_last_top_) {

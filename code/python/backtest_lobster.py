@@ -53,12 +53,33 @@ class Params:
     rebate_bp: float = 0.2
     queue_model: bool = True
     as_window_sec: float = 30.0
-    # Improvements
+    # Tier 1 improvements
     use_microprice: bool = True
-    obi_threshold: float = 0.30          # skip side when |OBI| exceeds this
-    vpin_kill: float = 1.0               # 1.0 = effectively off
+    obi_threshold: float = 0.30
+    vpin_kill: float = 1.0
     vpin_bucket_shares: float = 30000.0
     vpin_window: int = 50
+    # Tier 2 variance reduction
+    adaptive_sigma: bool = False         # OFI-based σ̂ from rolling mid-change variance
+    sigma_window_events: int = 200
+    dynamic_max_inv: bool = False        # max_inv ∝ 1/σ
+    eod_taper_weight: float = 0.0        # 0 = AS2008 unmodified; >0 = γ grows toward close
+    # Null-strategy modes for benchmarks
+    null_mode: str = "off"               # off | always_touch | random_side | buy_and_hold
+    # Stoikov 2018 microprice — load fixed-point table (None = first-order form)
+    stoikov_table_json: "Path | None" = None
+    # Hawkes process for arrivals — JSON from hawkes_arrivals.py.  When loaded,
+    # half-spread δ is scaled by (λ_t / μ)^hawkes_widen_exp at quote time.
+    hawkes_fit_json: "Path | None" = None
+    hawkes_widen_exp: float = 0.5
+    # Asymmetric per-side quoting: δ_bid = δ·(1 + asym·max(-OBI,0)),
+    #                              δ_ask = δ·(1 + asym·max(+OBI,0))
+    # 0 disables (symmetric AS2008).  0.5 widens the side OBI is leaning into.
+    asym_obi_weight: float = 0.0
+    # Queue-aware dynamic sizing.  Multiplies quote_size:
+    #     factor = (1 - dyn_size_weight·(σ̂/σ_ref - 1)) clamped [0.25, 2]
+    # AND scales further when behind the queue.  0 disables.
+    dyn_size_weight: float = 0.0
 
 
 @dataclass
@@ -99,7 +120,49 @@ def iter_lobster(msg_path: Path, book_path: Path, levels: int = 10):
             yield t, evt, size, px, d, bid_px, bid_sz, ask_px, ask_sz
 
 
+def load_stoikov_table(path: "Path | None"):
+    """Returns a callable (spread_ticks, bid_q, ask_q) -> mid adjustment in
+    price units (NOT ticks).  None if no table provided."""
+    if path is None:
+        return None
+    import json as _json
+    blob = _json.loads(Path(path).read_text())
+    M = blob["M"]                                # {"sp,im": value} in dollars
+    n_sp = int(blob["spread_states"])
+    n_im = int(blob["imbalance_buckets"])
+    flat = [0.0] * (n_sp * n_im)
+    for k, v in M.items():
+        sp, im = (int(x) for x in k.split(","))
+        flat[sp * n_im + im] = float(v)
+
+    def lookup(spread_ticks: float, bid_q: float, ask_q: float) -> float:
+        sp = max(0, min(n_sp - 1, int(round(spread_ticks)) - 1))
+        total = bid_q + ask_q
+        if total <= 0:
+            im = n_im // 2
+        else:
+            im = min(n_im - 1, int((bid_q / total) * n_im))
+        return flat[sp * n_im + im]
+    return lookup
+
+
+def load_hawkes_fit(path: "Path | None"):
+    """Returns (μ, α, β) or None."""
+    if path is None:
+        return None
+    import json as _json
+    blob = _json.loads(Path(path).read_text())
+    return float(blob["mu"]), float(blob["alpha"]), float(blob["beta"])
+
+
 def run(msg_path: Path, book_path: Path, p: Params):
+    stoikov = load_stoikov_table(p.stoikov_table_json)
+    hawkes = load_hawkes_fit(p.hawkes_fit_json)
+    hawkes_R = 0.0          # recursive intensity sum  Σ exp(−β·(t−t_i))
+    hawkes_last_t = None
+    hawkes_lambda = None    # current intensity (lazy)
+    hawkes_widen_log_sum = 0.0
+    hawkes_widen_count = 0
     cash = 0.0
     inv = 0.0
     standing_bid = None
@@ -134,6 +197,17 @@ def run(msg_path: Path, book_path: Path, p: Params):
     vpin_cur_total = 0.0
     current_vpin = 0.0
 
+    # Tier-2 adaptive σ from rolling mid history.
+    mid_history = deque(maxlen=p.sigma_window_events)
+    ts_history  = deque(maxlen=p.sigma_window_events)
+    sigma_dynamic = p.sigma
+
+    # Random-side null (deterministic seed for reproducibility).
+    import random
+    null_rng = random.Random(0xDEADBEEF)
+    bh_anchor_set = False
+    bh_anchor_px = 0.0
+
     for t_sec, evt, size, px, d, bid_px, bid_sz, ask_px, ask_sz in iter_lobster(msg_path, book_path):
         if t0 is None:
             t0 = t_sec
@@ -150,7 +224,21 @@ def run(msg_path: Path, book_path: Path, p: Params):
         # ---- Compute features used by the IMPROVED quoter ----
         total_top = bid_sz + ask_sz
         obi = ((bid_sz - ask_sz) / total_top) if total_top > 0 else 0.0
-        microprice = ((bid_px * ask_sz + ask_px * bid_sz) / total_top) if total_top > 0 else mid
+        if stoikov is not None:
+            spread_ticks_now = round((ask_px - bid_px) * 100)   # dollars × 100 = cents = ticks
+            microprice = mid + stoikov(spread_ticks_now, bid_sz, ask_sz)
+        else:
+            microprice = ((bid_px * ask_sz + ask_px * bid_sz) / total_top) if total_top > 0 else mid
+
+        # ---- Hawkes intensity update on each visible execution ----
+        if hawkes is not None and evt in (4, 5):
+            mu_h, alpha_h, beta_h = hawkes
+            if hawkes_last_t is None:
+                hawkes_R = 0.0
+            else:
+                hawkes_R = math.exp(-beta_h * (t_sec - hawkes_last_t)) * (1.0 + hawkes_R)
+            hawkes_lambda = mu_h + alpha_h * hawkes_R
+            hawkes_last_t = t_sec
 
         # ---- 1) Fill check on trade events using PREVIOUSLY standing quotes ----
         if evt in (4, 5):
@@ -179,10 +267,37 @@ def run(msg_path: Path, book_path: Path, p: Params):
                     if last_quoted_ask_px is not None and abs(px - last_quoted_ask_px) < 1e-9 and aggressor_buy:
                         queue_ahead_ask -= size
 
+                # Dynamic sizing factor — applies three multiplicative scalings:
+                #   vol     : 1/σ̂      (smaller in volatile regimes)
+                #   hawkes  : 1/(λ/μ)^x (smaller during arrival-rate clusters)
+                #   queue   : 1−queue_ahead/q_ref  (smaller when shoved back)
+                # All combined into bid_factor / ask_factor, then blended with
+                # the unit baseline by dyn_size_weight ∈ [0,1].
+                if p.dyn_size_weight > 0.0:
+                    sigma_ref = max(p.sigma, 1e-6)
+                    vol_factor = sigma_ref / max(sigma_dynamic if p.adaptive_sigma else sigma_ref, 1e-6)
+                    vol_factor = min(2.0, max(0.25, vol_factor))
+                    if hawkes is not None and hawkes_lambda is not None:
+                        mu_h = hawkes[0]
+                        ratio = max(1e-6, hawkes_lambda / max(mu_h, 1e-9))
+                        hawkes_factor = ratio ** (-p.hawkes_widen_exp)   # >1 cluster ⇒ <1
+                        hawkes_factor = min(2.0, max(0.25, hawkes_factor))
+                    else:
+                        hawkes_factor = 1.0
+                    q_ref = max(1.0, p.quote_size * 100.0)   # 100× quote size as ref depth
+                    qf_bid = max(0.25, 1.0 - max(queue_ahead_bid, 0.0) / q_ref)
+                    qf_ask = max(0.25, 1.0 - max(queue_ahead_ask, 0.0) / q_ref)
+                    raw_bid = vol_factor * hawkes_factor * qf_bid
+                    raw_ask = vol_factor * hawkes_factor * qf_ask
+                    bid_factor = 1.0 + p.dyn_size_weight * (raw_bid - 1.0)
+                    ask_factor = 1.0 + p.dyn_size_weight * (raw_ask - 1.0)
+                else:
+                    bid_factor = ask_factor = 1.0
+
                 if aggressor_buy and px >= standing_ask and inv > -p.max_inv and standing_post_ask:
                     can_fill = (not p.queue_model) or queue_ahead_ask <= 0
                     if can_fill:
-                        fill_qty = min(p.quote_size, size, p.max_inv + inv)
+                        fill_qty = min(p.quote_size * ask_factor, size, p.max_inv + inv)
                         if fill_qty > 0:
                             mid_at = mid
                             fee = fill_qty * standing_ask * fee_rate
@@ -194,7 +309,7 @@ def run(msg_path: Path, book_path: Path, p: Params):
                 elif (not aggressor_buy) and px <= standing_bid and inv < p.max_inv and standing_post_bid:
                     can_fill = (not p.queue_model) or queue_ahead_bid <= 0
                     if can_fill:
-                        fill_qty = min(p.quote_size, size, p.max_inv - inv)
+                        fill_qty = min(p.quote_size * bid_factor, size, p.max_inv - inv)
                         if fill_qty > 0:
                             mid_at = mid
                             fee = fill_qty * standing_bid * fee_rate
@@ -209,34 +324,96 @@ def run(msg_path: Path, book_path: Path, p: Params):
         tau = rem / p.horizon_sec
         sig2 = p.sigma * p.sigma
 
-        # AS2008 reservation price — anchored at MICROPRICE (Stoikov 2018) when enabled.
-        anchor = microprice if p.use_microprice else mid
-        r = anchor - inv * p.gamma * sig2 * tau
+        # ---- Tier 2: adaptive σ from rolling realized vol of mid ----
+        mid_history.append(mid)
+        ts_history.append(t_sec)
+        if p.adaptive_sigma and len(mid_history) >= 20:
+            diffs = [mid_history[i] - mid_history[i-1] for i in range(1, len(mid_history))]
+            ev_std = statistics.stdev(diffs) if len(diffs) > 1 else 0.0
+            dt_avg = (ts_history[-1] - ts_history[0]) / max(len(ts_history) - 1, 1)
+            sigma_dynamic = ev_std / max(math.sqrt(max(dt_avg, 1e-6)), 1e-9)
+            if sigma_dynamic <= 0:
+                sigma_dynamic = p.sigma
+        sigma_use = sigma_dynamic if p.adaptive_sigma else p.sigma
+        sig2 = sigma_use * sigma_use
 
+        # Tier 2: dynamic max_inv ∝ 1/σ.
+        if p.dynamic_max_inv:
+            ref_sigma = max(p.sigma, 1e-6)
+            inv_cap = p.max_inv * (ref_sigma / max(sigma_use, 1e-6))
+            inv_cap = min(max(inv_cap, 0.05 * p.max_inv), 4.0 * p.max_inv)
+        else:
+            inv_cap = p.max_inv
+
+        # Tier 2: EOD γ taper — gamma grows quadratically toward session close.
+        session_progress = 1.0 - tau
+        gamma_eff = p.gamma * (1.0 + p.eod_taper_weight * session_progress * session_progress)
+
+        # AS2008 reservation price.
+        anchor = microprice if p.use_microprice else mid
+        r = anchor - inv * gamma_eff * sig2 * tau
+
+        # AS2008 half-spread (closed form).  Used by Hawkes scaling and
+        # asymmetric form below.  At-the-touch posting (the default) ignores
+        # the price computed here and posts at bid_px / ask_px; the spread is
+        # only used to feed the queue model and per-side widen for the
+        # active-form variant.
+        delta = 0.5 * (gamma_eff * sig2 * tau
+                       + (2.0 / max(p.gamma, 1e-9)) * math.log(1.0 + p.gamma / p.k))
+
+        # Hawkes widen: when current intensity λ_t exceeds baseline μ, widen δ.
+        # A 4× cluster at hawkes_widen_exp=0.5 gives 2× spread.
+        if hawkes is not None and hawkes_lambda is not None:
+            mu_h = hawkes[0]
+            ratio = max(1e-6, hawkes_lambda / max(mu_h, 1e-9))
+            widen = ratio ** p.hawkes_widen_exp
+            delta *= widen
+            hawkes_widen_log_sum += math.log(widen)
+            hawkes_widen_count += 1
+
+        # Asymmetric per-side: widen the side OBI is leaning into.
+        # OBI > 0 → bid stack heavy → ask is the side we'll get picked off on.
+        d_bid = delta * (1.0 + p.asym_obi_weight * max(-obi, 0.0))
+        d_ask = delta * (1.0 + p.asym_obi_weight * max(+obi, 0.0))
+
+        # Buy-and-hold null: handled at end-of-run via mid_open/mid_last; here we just don't quote.
         bid = bid_px
         ask = ask_px
 
-        side_long  = (inv >  0.5 * p.max_inv)
-        side_short = (inv < -0.5 * p.max_inv)
+        side_long  = (inv >  0.5 * inv_cap)
+        side_short = (inv < -0.5 * inv_cap)
 
         mispriced_up   = (r > ask_px)
         mispriced_down = (r < bid_px)
 
-        # OBI side gating: bid-heavy book (OBI > thr) ⇒ next tick likely up
-        # ⇒ skip ASK (we'd sell into a rising market). Ask-heavy ⇒ skip BID.
-        obi_block_bid = (obi < -p.obi_threshold)
-        obi_block_ask = (obi >  p.obi_threshold)
+        if p.null_mode in ("always_touch",):
+            obi_block_bid = obi_block_ask = False
+            vpin_kill = False
+        elif p.null_mode in ("random_side",):
+            obi_block_bid = obi_block_ask = False
+            vpin_kill = False
+        else:
+            obi_block_bid = (obi < -p.obi_threshold)
+            obi_block_ask = (obi >  p.obi_threshold)
+            vpin_kill = (current_vpin >= p.vpin_kill)
         if obi_block_bid: n_obi_block_bid += 1
         if obi_block_ask: n_obi_block_ask += 1
-
-        # VPIN kill switch — pull both sides above threshold.
-        vpin_kill = (current_vpin >= p.vpin_kill)
         if vpin_kill: n_vpin_kill += 1
 
-        post_bid = ((inv <  p.max_inv) and not side_long  and not mispriced_down
-                    and not obi_block_bid and not vpin_kill)
-        post_ask = ((inv > -p.max_inv) and not side_short and not mispriced_up
-                    and not obi_block_ask and not vpin_kill)
+        if p.null_mode == "buy_and_hold":
+            post_bid = post_ask = False
+        elif p.null_mode == "always_touch":
+            post_bid = (inv <  inv_cap)
+            post_ask = (inv > -inv_cap)
+        elif p.null_mode == "random_side":
+            choice = null_rng.random() < 0.5
+            post_bid = choice and (inv <  inv_cap)
+            post_ask = (not choice) and (inv > -inv_cap)
+        else:
+            post_bid = ((inv <  inv_cap) and not side_long  and not mispriced_down
+                        and not obi_block_bid and not vpin_kill)
+            post_ask = ((inv > -inv_cap) and not side_short and not mispriced_up
+                        and not obi_block_ask and not vpin_kill)
         active = post_bid or post_ask
         if active:
             n_quoted += 1
@@ -293,6 +470,15 @@ def run(msg_path: Path, book_path: Path, p: Params):
         rebate_total += f.qty * f.fill_px * p.rebate_bp * 1e-4
 
     final_eq = cash + inv * mid_last
+
+    # Buy-and-hold null override: simulate buying max_inv at the open, holding to close.
+    if p.null_mode == "buy_and_hold":
+        held = p.max_inv
+        bh_pnl = held * (mid_last - mid_open)
+        cash = -held * mid_open
+        inv = held
+        final_eq = bh_pnl
+        fills = []  # PnL decomposition becomes 0 except inventory MTM
 
     # Per-minute equity for Sharpe-ish.
     minute_pnl = {}
@@ -398,6 +584,29 @@ def main() -> None:
                     help="pull both sides when VPIN >= this. 1.0 = off")
     ap.add_argument("--vpin-bucket-shares", type=float, default=30000.0)
     ap.add_argument("--vpin-window", type=int, default=50)
+    # Tier 2
+    ap.add_argument("--adaptive-sigma", choices=["on", "off"], default="off")
+    ap.add_argument("--sigma-window-events", type=int, default=200)
+    ap.add_argument("--dynamic-max-inv", choices=["on", "off"], default="off")
+    ap.add_argument("--eod-taper-weight", type=float, default=0.0)
+    # Null benchmarks
+    ap.add_argument("--null-mode",
+                    choices=["off", "always_touch", "random_side", "buy_and_hold"],
+                    default="off")
+    # Stoikov 2018 fixed-point microprice table (JSON from microprice_offline.py)
+    ap.add_argument("--stoikov-table", type=Path, default=None,
+                    help="Optional path to Stoikov microprice table JSON")
+    # Hawkes process — fitted (μ,α,β) JSON; widens δ when intensity > μ.
+    ap.add_argument("--hawkes-fit", type=Path, default=None,
+                    help="Optional path to Hawkes fit JSON (from hawkes_arrivals.py)")
+    ap.add_argument("--hawkes-widen-exp", type=float, default=0.5,
+                    help="δ ← δ · (λ_t/μ)^exp.  0 disables, 0.5 = sqrt scaling")
+    # Asymmetric per-side widening based on OBI sign.
+    ap.add_argument("--asym-obi-weight", type=float, default=0.0,
+                    help="Asymmetric per-side δ widening from OBI; 0=symmetric")
+    # Queue-aware dynamic sizing.
+    ap.add_argument("--dyn-size-weight", type=float, default=0.0,
+                    help="Dynamic size scaling weight; 0=fixed quote_size")
     args = ap.parse_args()
 
     p = Params(
@@ -411,6 +620,16 @@ def main() -> None:
         vpin_kill=args.vpin_kill,
         vpin_bucket_shares=args.vpin_bucket_shares,
         vpin_window=args.vpin_window,
+        adaptive_sigma=(args.adaptive_sigma == "on"),
+        sigma_window_events=args.sigma_window_events,
+        dynamic_max_inv=(args.dynamic_max_inv == "on"),
+        eod_taper_weight=args.eod_taper_weight,
+        null_mode=args.null_mode,
+        stoikov_table_json=args.stoikov_table,
+        hawkes_fit_json=args.hawkes_fit,
+        hawkes_widen_exp=args.hawkes_widen_exp,
+        asym_obi_weight=args.asym_obi_weight,
+        dyn_size_weight=args.dyn_size_weight,
     )
     run(args.msg, args.book, p)
 

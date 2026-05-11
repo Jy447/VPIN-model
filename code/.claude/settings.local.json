@@ -1,0 +1,15 @@
+{
+  "permissions": {
+    "allow": [
+      "Read(///wsl.localhost/Ubuntu-20.04/home/sun/**)",
+      "Read(///wsl.localhost/Ubuntu-20.04/home/sun/csapp/**)",
+      "Bash(g++ -std=c++17 -Wall -Werror=return-type 01_template_type_deduction.cpp -o /tmp/check_a)",
+      "Bash(g++ -std=c++17 -Wall 04_variadic_templates.cpp -o /tmp/check_b)",
+      "Read(//proc/**)",
+      "Read(//c//**)",
+      "Bash(mount)",
+      "Bash(cygpath -w /home/sun/csapp/effectiveC++/effective_modern_cpp/09_cpp17/)",
+      "Bash(cygpath -w /home/sun)"
+    ]
+  }
+}

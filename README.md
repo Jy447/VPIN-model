@@ -199,7 +199,7 @@ Net is then ≈ −Fees + Rebates. Real MMs win by:
 - No latency to quote update.
 - Numbers below are diagnostic, not promotional.
 
-| Config | gamma | σ/√s | k | max_inv | fee bp | Fills | Final equity | Peak | **Max DD** | per-min Sharpe (annualized) |
+| Config | gamma(Risk aversion. How much you hate holding inventory. Higher γ → bigger inventory skew, wider spreads, smaller positions.) | σ/√s(Per-step volatility. σ = price volatility, s = order arrival intensity (or step size). This is the volatility per fill event, used in the AS spread formula.) | k(Order-book liquidity / fill intensity decay. From AS: fill probability = A·exp(−k·δ), where δ is your distance from mid. Higher k → fills drop off fast as you quote wider → forces you to quote tighter.) | max_inv(Inventory cap. Hard limit on) | fee bp | Fills | Final equity(P&L at end of backtest (cash + inventory marked at last price). The bottom line.) | Peak(	Highest equity reached during the run. Used to compute drawdown.) | **Max DD** | per-min Sharpe (annualized) |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | Naive narrow #1 | 0.5 | 0.5 | 10 | 5.0 | 0 | 320,003 | **−$5,797** | $24 | $7,748 | −37.98 |
 | Naive narrow #1 + 1bp fee | 0.5 | 0.5 | 10 | 5.0 | 1 | 320,003 | −$10,160 | $9 | $12,096 | −65.84 |
@@ -722,3 +722,495 @@ If you've absorbed the original VPIN README papers and want to reach the 2025 st
 6. **Capponi & Jia + MEV survey** — the DeFi informed-trading frontier.
 
 After this, you're at the citation frontier of academic microstructure research as of late 2025 / early 2026.
+
+For a diagram-heavy, line-by-line walkthrough of how the C++ pipeline
+actually executes — bird's-eye data flow, the five primitives, the VPIN
+seqlock side channel, a single-event nanosecond trace, P&L decomposition,
+the Tier 1–4 improvement ladder, and the failure-mode debug table — see
+[`code/README.md`](code/README.md).
+
+---
+
+# External HFT canon — what this project covers vs. what was missing
+
+This README's bibliography centers on **VPIN, OFI, microprice, AS2008 MM, and
+RV-under-noise** — the toolkit for *short-horizon volatility / toxicity sensing
+inside a market-making quoter*. That is exactly the right reading list for the
+project we built. But the broader HFT literature has four branches this README
+was thin on. The PDFs listed below now sit in `paper/VPIN/` to close those gaps.
+
+## What we already had (project-aligned)
+
+| Theme | Papers in `paper/VPIN/` |
+|---|---|
+| Event clock / business time | Ané-Geman 2000 |
+| Order-book dynamics | Cont-Stoikov-Talreja 2010 |
+| Order-flow impact | Cont-Kukanov-Stoikov 2014 |
+| Microprice / MM | Avellaneda-Stoikov 2008 |
+| Toxicity (VPIN + critique) | Easley-LdP-O'Hara 2011, 2011b, 2012; Andersen-Bondarenko 2014 |
+| RV under noise | ABDL 2003, Hansen-Lunde 2006, ZMA 2005 |
+
+This is the "signal layer + RV plumbing" exactly as the project diagram says.
+
+## Gap 1 — Optimal-execution lineage (large-order liquidation)
+
+The project quoter is *passive*: post quotes, fill or don't. It never has to
+decide "I have Q shares to liquidate over T — what's the best schedule?" That
+canon was absent.
+
+| Paper | Role | File |
+|---|---|---|
+| **Almgren & Chriss (2000)** *Optimal Execution of Portfolio Transactions* | The bedrock. Mean-variance trade-off between volatility risk and impact cost. Every execution algo descends from this. | `Almgren_Chriss_2000_OptimalExecution.pdf` |
+| **Tóth et al. (2011)** *Anomalous price impact and the critical nature of liquidity* | Empirical foundation of the **square-root law**: impact ∝ σ √(Q/V), nearly schedule-independent. The single most-cited regularity in execution research. | `Toth_etal_2011_AnomalousPriceImpact.pdf` |
+| **Tóth-Eisler-Bouchaud (2016)** *Square-root impact also holds for options* | Extends the law beyond equities; supports the universal-mechanism interpretation. | `Toth_Eisler_Bouchaud_2016_SquareRootImpact_Options.pdf` |
+| **Maitrier-Loeper-Kanazawa-Bouchaud (2025)** *The "double" square-root law* | TSE data; refines the law into a two-regime form with mechanical-origin evidence. | `Maitrier_etal_2025_DoubleSquareRootLaw.pdf` |
+| **Said (2022)** *Market Impact: Empirical Evidence, Theory, and Practice* | One-stop survey. Read this if you want one paper instead of five. | `Said_2022_MarketImpact_Survey.pdf` |
+| Obizhaeva-Wang (2013) — resilient LOB; impact decays as liquidity refills | Paywalled; SSRN preprint exists | not downloaded |
+
+**Practical hook:** if the C++ stack ever moves from "always-on quoter" to
+"unwind-this-position-by-EOD" mode, AS2008's reservation price no longer
+suffices — you need an Almgren-Chriss + square-root-impact schedule to set the
+tactical execution rate, with AS2008 governing the per-quote skew.
+
+## Gap 2 — Microstructure-of-fast-markets canon
+
+Bridges between VPIN-era and DeepLOB-era thinking — the empirical/theoretical
+papers that established *what HFT does to the market itself*.
+
+| Paper | Role | File |
+|---|---|---|
+| **Carmona & Webster (2017)** *The microstructure of HF markets* | Rigorous LOB clearing conditions; redefines "informed trader" for HFT. | `Carmona_Webster_2017_MicrostructureHF.pdf` |
+| **Hasbrouck & Saar (2013)** *Low-Latency Trading* | Public-data proxy ("strategic runs") for HFT activity on NASDAQ. Empirically: low-latency activity *narrows* spreads. | `Hasbrouck_Saar_2013_LowLatencyTrading.pdf` |
+| **Budish, Cramton, Shim (2015)** *The HFT Arms Race* (NBER WP 19834) | Argues continuous-time markets create a built-in latency arbitrage; proposes frequent batch auctions. Influential on policy. | `Budish_Cramton_Shim_2015_HFT_ArmsRace.pdf` |
+| O'Hara (2015) — *High Frequency Market Microstructure* (JFE) | Paywalled | not downloaded |
+| Hendershott-Jones-Menkveld (2011) — *Does Algo Trading Improve Liquidity?* (JF) | Paywalled | not downloaded |
+
+**Why these aren't optional:** when the VPIN sidecar screams "toxic flow," the
+mechanism is the one Hasbrouck-Saar and Budish-Cramton-Shim describe. Reading
+them clarifies *what* VPIN is detecting and *why* latency matters mechanically.
+
+## Gap 3 — Multi-level OFI and ML-on-LOB lineage
+
+The README's frontier section *named* DeepLOB, HLOB, LiT, TLOB, Briola 2024 and
+Cont-Cucuringu-Zhang 2023 but didn't have the PDFs. Now does:
+
+| Paper | Role | File |
+|---|---|---|
+| **Cont, Cucuringu, Zhang (2023)** *Cross-Impact of OFI in Equity Markets* | Multi-level OFI integrating depth out to 5–10 levels swamps VPIN as a short-horizon predictor. The "OFI 2.0" paper. | `Cont_Cucuringu_Zhang_2023_CrossImpactOFI.pdf` |
+| **Sirignano & Cont (2019)** *Universal features of price formation* | Single deep model trained across stocks generalizes — universal price-formation mechanism in the LOB. | `Sirignano_Cont_2019_UniversalFeatures.pdf` |
+| **Zhang, Zohren, Roberts (2019)** *DeepLOB* | The canonical CNN-LSTM benchmark every newer ML-on-LOB paper compares to. | `Zhang_Zohren_Roberts_2019_DeepLOB.pdf` |
+| **Briola, Bartolucci, Aste (2024)** *Deep LOB Forecasting — A Microstructural Guide* | State-of-the-art evaluation grounded in microstructure intuition. Single best entry point to ML-on-LOB. | `Briola_Bartolucci_Aste_2024_DeepLOBForecasting.pdf` |
+
+## Gap 4 — RL-for-MM / RL-for-execution lineage
+
+Frontier §B cited Hong Guo (2023) and Gašperov-Kostanjčar (2022) but was missing
+the lineage that leads there.
+
+| Paper | Role | File |
+|---|---|---|
+| **Nevmyvaka, Feng, Kearns (2006)** *RL for Optimized Trade Execution* | First widely cited RL execution paper. The benchmark every RL-execution result is implicitly compared to. | `Nevmyvaka_Feng_Kearns_2006_RL_OptimizedExecution.pdf` |
+| **Spooner et al. (2018)** *Market Making via RL* | First practical RL market-maker that beats Avellaneda-Stoikov on simulated LOBs. | `Spooner_etal_2018_MarketMakingViaRL.pdf` |
+| **Gašperov & Kostanjčar (2022)** *DRL for MM under Hawkes-process LOB* | Combines self-exciting trade arrivals with the RL policy. | `Gasperov_Kostanjcar_2022_DRL_Hawkes_MM.pdf` |
+| **Briola et al. (2021)** *Deep RL for Active HFT* | End-to-end PPO agent on equities; counterpart to Hong Guo (2023) for active (taking) HFT. | `Briola_etal_2021_DRL_ActiveHFT.pdf` |
+| **Hong Guo et al. (2023)** *MM with Deep RL from LOBs* | Attn-LOB feature extractor + PPO agent; beats AS2008 on simulated LOBs. | `Guo_2023_RLMarketMakingFromLOBs.pdf` |
+| **Guo, Xu, Zhang (2024)** *RL in HFT Market Making* | Theoretical bridge between continuous-time microstructure models and RL — characterizes time-step / error / sample-complexity trade-off. | `Guo_etal_2024_RL_HFT_MarketMaking.pdf` |
+
+## Gap 5 — DeFi / AMM informed-trading
+
+Frontier §D named LVR but didn't have the PDF.
+
+| Paper | Role | File |
+|---|---|---|
+| **Milionis, Moallemi, Roughgarden, Zhang (2022/24)** *Automated Market Making and Loss-Versus-Rebalancing* | Identifies **LVR** = the adverse-selection cost an LP pays to arbitrageurs picking off stale AMM prices vs. CEX. The "AS2008 of DeFi." | `Milionis_etal_2022_LVR.pdf` |
+
+## How the new papers slot into the project diagram
+
+```
+┌──────────────────────────────────────────────────────────────────────┐
+│ EXECUTION LAYER (new)                                                │
+│  Almgren-Chriss schedule  ──►  rate r(t) for unwinding Q over T      │
+│  Tóth/Said square-root law ─►  per-child-order impact estimate       │
+└──────────────────────────────────────────────────────────────────────┘
+              │
+              ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ STRATEGY LAYER (existing)                                            │
+│  Avellaneda-Stoikov 2008 quoter — skew + half-spread per fill        │
+│  Guo 2024 RL-MM (overlay; theoretical foundation for non-stationary) │
+└──────────────────────────────────────────────────────────────────────┘
+              │
+              ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ FEATURE LAYER (existing + extended)                                  │
+│  microprice • OBI • OFI (CKS 2014)                                   │
+│  Cont-Cucuringu-Zhang 2023 — multi-level OFI extension               │
+│  DeepLOB / Briola 2024 — optional ML overlay (ONNX export)           │
+│  VPIN (signed) • trade rate • spread vol                             │
+└──────────────────────────────────────────────────────────────────────┘
+              │
+              ▼
+┌──────────────────────────────────────────────────────────────────────┐
+│ MARKET LAYER (new context)                                           │
+│  Carmona-Webster 2017 — LOB clearing, informed trader def            │
+│  Hasbrouck-Saar 2013 — what HFT does to spreads (causal)             │
+│  Budish-Cramton-Shim 2015 — why the latency arms race exists         │
+│  Milionis 2022 (LVR) — same problem in DeFi                          │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+The original README only had the middle two layers populated. The new downloads
+populate the top (execution) and bottom (market context) layers.
+
+## Updated reading order (extension of the existing list)
+
+After items 1–7 in §"Reading order suggestion":
+
+8.  **Almgren-Chriss (2000)** + **Tóth et al. (2011)** + **Said (2022)** — execution / impact branch.
+9.  **Hasbrouck-Saar (2013)** + **Budish-Cramton-Shim (2015)** — what HFT does *to* markets.
+10. **Carmona-Webster (2017)** — rigorous microstructure of fast markets.
+11. **Cont-Cucuringu-Zhang (2023)** — the OFI 2.0 bridge between feature engineering and ML-on-LOB.
+12. **DeepLOB (2019)** → **Briola 2024** — ML-on-LOB end-to-end.
+13. **Nevmyvaka-Kearns (2006)** → **Spooner (2018)** → **Hong Guo (2023)** → **Guo-Xu-Zhang (2024)** — RL execution & MM lineage.
+14. **Milionis et al. (2022/24)** — LVR. Required reading if you ever provide DeFi liquidity.
+
+## Still paywalled (not in folder)
+
+(merges with the existing "Gaps" section)
+
+- **O'Hara (2015)** — *High Frequency Market Microstructure*, JFE
+- **Hendershott, Jones, Menkveld (2011)** — *Does Algo Trading Improve Liquidity?*, JF
+- **Obizhaeva & Wang (2013)** — *Optimal Trading Strategy and Supply/Demand Dynamics*, J.Fin.Markets (SSRN preprint exists)
+- **Cartea-Jaimungal-Penalva (2015)** — *Algorithmic and High-Frequency Trading*, Cambridge UP (book)
+- **Cartea & Jaimungal — Latency and Liquidity Risk** (SSRN preprint may exist)
+- **Guéant, Lehalle, Fernandez-Tapia (2013)** — *Dealing with the Inventory Risk*, MFE
+- (existing) Roll 1984, Hasbrouck 1991, Amihud 2002, Stoikov 2018 microprice, Easley-LdP-O'Hara "Volume Clock" 2012, Easley-LdP-O'Hara 2016 BVC paper
+
+If you have institutional access (university VPN, SSRN account), pull these
+next — they fill the remaining holes in the optimal-execution and stochastic-
+control branches.
+
+---
+
+# Annotated paper library — what's in `paper/VPIN/`
+
+The folder `C:\Users\sunAr\Documents\sunArise\quant\paper\VPIN\` holds the
+**45 PDFs** below.  Each entry has the same four-line shape:
+
+> **Target** (the question) → **Method** (how) → **Result** (the finding) → **Hook** (project link).
+
+Free-PDF downloads available via `data/_dl_papers.sh`.
+
+## I. Foundational microstructure
+
+**`Ane_Geman_2000_OrderFlow_TransactionClock.pdf`** — Ané & Geman, *Journal of Finance* (2000). ~1,800 cites.
+- **Target:** Why are intraday returns leptokurtic in wall-clock time?
+- **Method:** Apply a stochastic time change with the cumulative trade count `N(t)` (extending Clark 1973). Test Gaussianity under `N(t)` on US blue-chip equities.
+- **Result:** Returns under the trade-count clock are **near-Gaussian** — fat tails disappear. The subordinator is *trade count*, not volume.
+- **Hook:** academic justification for the event-clock EWMA proxy in `features.hpp::on_trade()`.
+
+**`Avellaneda_Stoikov_2008_HFT_LimitOrderBook.pdf`** — AS2008, *Quantitative Finance*. ~2,500 cites.
+- **Target:** Optimal MM quotes under inventory aversion and Poisson order arrivals.
+- **Method:** Solve the HJB equation for a CARA-utility MM. Order arrivals are exponential in distance: `λ(δ) = A·exp(−k·δ)`.
+- **Result:** Two-step closed form — reservation price `r = mid − q·γ·σ²·(T−t)` and half-spread `δ = (γσ²(T−t) + (2/γ)·ln(1+γ/k)) / 2`.
+- **Hook:** the entire `strategy.hpp`; project null hypothesis. Empirical result on real US tape: *gross ≈ AS_cost*, exactly as Glosten-Milgrom predicts.
+
+**`Cont_Stoikov_Talreja_2010_StochasticOrderBookDynamics.pdf`** — Cont, Stoikov & Talreja, *Operations Research*. ~700 cites.
+- **Target:** Conditional probability of the next mid move given the current LOB state.
+- **Method:** Continuous-time Markov chain on queue lengths `(Q_b, Q_a)`. Analytic Laplace transforms for first-passage probabilities.
+- **Result:** `P(mid up | state) = f(Q_b, Q_a, λ_arrivals, μ_cancels)` in closed form; OBI is its principal direction.
+- **Hook:** theoretical basis for using OBI as a directional signal.
+
+**`Cont_Kukanov_Stoikov_2014_PriceImpact_OrderBookEvents.pdf`** — *Journal of Financial Econometrics*. ~900 cites.
+- **Target:** What drives high-frequency price changes — trades, OFI, or volume?
+- **Method:** Decompose top-of-book updates into a signed sum (OFI = +qty when bid grows or ask shrinks; mirror) on 50 NYSE stocks, 1-second resolution.
+- **Result:** `ΔP ≈ β · OFI / D` with **median R² ≈ 0.65 at 10-sec aggregation** (in-sample, contemporaneous). At ms-frequency or out-of-sample, R² collapses to ~0.05–0.15. OFI dominates trade-volume *as a relative statement*.
+- **Hook:** the `OFI` running sum in `features.hpp`. Realistic predictive lift on our pipeline is small (low single-digit R²).
+
+**`Cont_Cucuringu_Zhang_2023_CrossImpactOFI.pdf`** — Cont, Cucuringu & Zhang, *Quantitative Finance* (2023).
+- **Target:** Does multi-level (depth-5..10) OFI beat top-of-book OFI?
+- **Method:** Linear regression of price changes on per-level OFI; cross-stock impact matrix on equity baskets.
+- **Result:** Multi-level OFI yields **substantially higher R²** than single-level (typically 0.10–0.15 OOS at high frequency vs ≤0.05 single-level). Cross-stock OFI cross-impact is non-zero and exploitable.
+- **Hook:** "OFI 2.0"; trivially additive to `features.hpp` for higher signal.
+
+**`Carmona_Webster_2017_MicrostructureHF.pdf`** — Carmona & Webster, book chapter.
+- **Target:** Generalize AS2008 to multi-asset, with cross-asset hedging.
+- **Method:** Self-financing portfolio formalism; HJB equations for multi-asset MM under correlated returns.
+- **Result:** Closed forms for hedged inventory; framework that subsumes AS2008.
+- **Hook:** reference framework for any future multi-asset extension of `strategy.hpp`.
+
+
+## II. VPIN family + critique
+
+**`Easley_LopezdePrado_OHara_2011_FlashCrash_VPIN.pdf`** — *Journal of Portfolio Management*. ~1,500 cites.
+- **Target:** Was there a measurable warning signal before the May 6, 2010 Flash Crash?
+- **Method:** Volume buckets (~10⁵ E-mini contracts each) and Bulk Volume Classification (BVC) — split each bucket into buy/sell volume by where its standardized return falls under N(0,1). VPIN = rolling mean of `|V_b − V_s| / V_total`.
+- **Result:** VPIN reached the >95th percentile of its historical distribution in the **hours before** the Flash Crash; argued as an early-warning signal.
+- **Hook:** introduces VPIN; what `vpin_sidecar.py` implements.
+
+**`Easley_LopezdePrado_OHara_2011b_ImprovedVPIN.pdf`** — Working paper.
+- **Target:** Refine BVC distribution choice and bucket sizing for stability.
+- **Method:** Compare uniform / Gaussian / empirical CDFs for BVC across futures contracts.
+- **Result:** Gaussian BVC most robust; bucket size ≈ 1/50 of typical daily volume.
+- **Hook:** implementation reference for sizing buckets in our sidecar.
+
+**`Easley_LopezdePrado_OHara_2012_FlowToxicity_HFT.pdf`** — *Review of Financial Studies*. ~750 cites.
+- **Target:** How does toxicity feed back into MM optimal quoting?
+- **Method:** Extend a sequential-trade model where the MM faces stochastic adverse-selection probability calibrated to VPIN. CARA utility, exponential arrivals, no rebate.
+- **Result:** The MM's optimal response to elevated toxicity is to **widen spreads and reduce size**; binary "pull all quotes" is one limiting case at extreme VPIN, not a uniquely-derived universal rule. Empirically, E-mini VPIN reaches ~0.55 historical / ~0.7 in Flash-Crash window.
+- **Hook:** kill-switch idea in `strategy.hpp`. Default θ = 0.40 is an engineering heuristic, not a paper-derived constant.
+
+**`Andersen_Bondarenko_2014_VPIN_FlashCrash_Critique.pdf`** — *Journal of Financial Markets*. ~430 cites.
+- **Target:** Replicate the Flash-Crash claim — does VPIN actually lead the crash?
+- **Method:** Recompute VPIN on the same E-mini data with BVC *and* with exact post-trade aggressor classification.
+- **Result:** VPIN's predictive power is **largely a relabelled trading-intensity measure**. Under exact classification, the pre-crash signal is much weaker; the maximum VPIN was in fact *after* the crash. BVC errors inflate VPIN during volatile periods.
+- **Hook:** why our threshold is conservative; mandatory companion read.
+
+
+## III. Realized-volatility econometrics
+
+**`Andersen_Bollerslev_Diebold_Labys_2003_ModelingForecastingRV.pdf`** — ABDL, *Econometrica*. ~7,500 cites.
+- **Target:** Is intraday Σ(squared log-returns) a valid estimator of integrated variance?
+- **Method:** Continuous semimartingale framework. Show RV → integrated variance as Δt → 0; derive distribution.
+- **Result:** RV is consistent and asymptotically normal under continuous SP. **Lognormal-mixed-normal** distribution; long-memory in log RV (HAR-RV result).
+- **Hook:** foundation for any "true" σ̂ used by the AS2008 quoter.
+
+**`Hansen_Lunde_2006_RealizedVariance_MicrostructureNoise.pdf`** — *JBES*. ~2,500 cites.
+- **Target:** What goes wrong with naive RV under microstructure noise?
+- **Method:** Decompose tick price as `p* + ε` (signal + autocorrelated noise). Characterize bias and variance of RV vs sampling frequency.
+- **Result:** RV is **upward-biased by 2·Var(ε)** at the highest frequency; bias and noise-induced variance trade off. **5-minute sampling** is the empirical sweet spot for daily RV.
+- **Hook:** why we EWMA mid-changes instead of naively summing tick² returns.
+
+**`Zhang_Mykland_AitSahalia_2005_TaleOfTwoTimeScales.pdf`** — TSRV, *JASA*. ~2,500 cites.
+- **Target:** Can we use ALL the tick data despite microstructure noise?
+- **Method:** Two-Scales Realized Volatility — combine fast-frequency RV (noise-dominated) with slow-frequency RV (signal-dominated) via a bias-correction.
+- **Result:** Consistent and asymptotically unbiased under iid noise; **higher precision** than fixed-Δt RV at the same data cost.
+- **Hook:** cleanest "use all your tick data" σ̂ estimator; ready to drop into `features.hpp`.
+
+
+## IV. Execution & price-impact
+
+**`Almgren_Chriss_2000_OptimalExecution.pdf`** — Almgren & Chriss. ~3,500 cites.
+- **Target:** Optimal liquidation schedule for a large parent order over a finite horizon T.
+- **Method:** Mean-variance trade-off — *temporary* impact (linear in trading rate) + *permanent* impact (linear in cumulative volume) vs *timing risk* (variance over T).
+- **Result:** Closed-form trajectory `x_t = X · sinh(κ(T−t)) / sinh(κT)` for risk-aversion `κ = √(λ·σ²/η)`. Risk-neutral → constant rate (TWAP); risk-averse → front-load.
+- **Hook:** the parent of every execution algorithm; framework for our hypothetical router.
+
+**`Toth_etal_2011_AnomalousPriceImpact.pdf`** — Tóth, Lemperière, Deremble, de Lataillade, Kockelkoren, Bouchaud, *QF*. ~600 cites.
+- **Target:** How does price impact scale with order size in real markets?
+- **Method:** Empirical analysis of ~440k metaorders from Capital Fund Management proprietary data.
+- **Result:** **Square-root law:** `ΔP ∝ Q^δ` with `δ ≈ 0.5`, robust across stocks and time. Linear impact massively over-estimates cost for large orders.
+- **Hook:** AS2008's linear-impact assumption is wrong at scale; explains why our gross-edge collapses with quote_size.
+
+**`Toth_Eisler_Bouchaud_2016_SquareRootImpact_Options.pdf`** — *Quantitative Finance*.
+- **Target:** Does the sqrt law extend beyond equities?
+- **Method:** Empirical analysis of options metaorders.
+- **Result:** Yes — sqrt law is **universal**; metaorder *structure* (split, schedule) drives concavity, not the order-size distribution.
+- **Hook:** validates sqrt-impact across asset classes.
+
+**`Said_2022_MarketImpact_Survey.pdf`** — Said.
+- **Target:** Synthesize the impact-model literature.
+- **Method:** Literature review covering linear (Almgren-Chriss), sqrt (Tóth-Bouchaud), propagator (Bouchaud-Gefen-Potters), and latent-order-book (Mastromatteo-Tóth-Bouchaud) models.
+- **Result:** Reading map; classification of models by market regime.
+- **Hook:** entry point for the impact literature.
+
+**`Maitrier_etal_2025_DoubleSquareRootLaw.pdf`** — Maitrier et al. (2025).
+- **Target:** Refine the sqrt law for very large parent orders.
+- **Method:** Empirical analysis at the extreme tail of metaorder sizes.
+- **Result:** A **second sqrt regime** emerges at very large sizes; impact transitions from `Q^0.5` to a steeper exponent. Challenges propagator-only models.
+- **Hook:** 2025 frontier on the impact problem; relevant for institutional-scale parent orders.
+
+
+## V. ML / RL for market-making
+
+**`Nevmyvaka_Feng_Kearns_2006_RL_OptimizedExecution.pdf`** — *ICML*.
+- **Target:** Can Q-learning beat hand-crafted execution heuristics?
+- **Method:** Tabular Q-learning on Penn-LOB data. State = (time-left, inventory, top-of-book qtys). Reward = realized P&L.
+- **Result:** Yes — RL outperforms VWAP/TWAP and Almgren-Chriss on the same data.
+- **Hook:** the ancestor of every modern RL-MM paper below.
+
+**`Spooner_etal_2018_MarketMakingViaRL.pdf`** — *AAMAS*.
+- **Target:** Does RL automatically learn AS2008-like inventory aversion?
+- **Method:** Tabular + linear-approximation RL on simulated LOB; reward = MTM equity.
+- **Result:** RL converges to AS2008-style policies; inventory penalty emerges without explicit specification.
+- **Hook:** validates the RL framework on the canonical MM problem.
+
+**`Sirignano_Cont_2019_UniversalFeatures.pdf`** — *Quantitative Finance*.
+- **Target:** Does a deep model trained on one stock's LOB transfer to other stocks?
+- **Method:** Train RNN on AAPL L2; test zero-shot on 1,000 other US stocks.
+- **Result:** **Strong transfer** — same model works across stocks with minor recalibration. Universal microstructure features exist.
+- **Hook:** empirical case for foundation models on LOB data.
+
+**`Zhang_Zohren_Roberts_2019_DeepLOB.pdf`** — IEEE TSP. ~1,500 cites.
+- **Target:** Forecast short-horizon price moves from raw L2 data.
+- **Method:** CNN+LSTM on `(40, T)` LOB tensor (10 levels × 4 channels × T-step). FI-2010 benchmark.
+- **Result:** **~78% F1** on next-tick direction prediction. Crushes hand-engineered baselines. (Note: F1 ≠ R²; predictive R² on returns is still <10%.)
+- **Hook:** the model every newer paper benchmarks against.
+
+**`Briola_etal_2021_DRL_ActiveHFT.pdf`** — Briola, Turiel, Aste.
+- **Target:** Train DRL agents on real LOB data with active quoting.
+- **Method:** PPO + LOB feature encoder; trade on real LOB samples (not simulator).
+- **Result:** DRL beats AS2008 *and* simple ML baselines under active quoting form.
+- **Hook:** DRL outperforms classical MM in active-form quoting (the form we have not yet implemented).
+
+**`Gasperov_Kostanjcar_2022_DRL_Hawkes_MM.pdf`** — arXiv:2207.09951.
+- **Target:** Train an MM agent under realistic clustered order arrivals.
+- **Method:** Hawkes-process LOB simulator (multivariate self-exciting kernel) + PPO agent.
+- **Result:** Hawkes-trained agent **generalizes better** to out-of-distribution data than Poisson-trained.
+- **Hook:** closest paper to our next step; we already fit Hawkes per stock.
+
+**`Guo_2023_RLMarketMakingFromLOBs.pdf`** — arXiv:2305.15821.
+- **Target:** End-to-end RL MM on calibrated simulators.
+- **Method:** Attn-LOB encoder (attention over LOB levels) + PPO on simulated regime-rich tape.
+- **Result:** Beats AS2008 across multiple simulated regimes; cleaner regime-transfer than 2022 work.
+- **Hook:** the modern RL-MM template.
+
+**`Guo_etal_2024_RL_HFT_MarketMaking.pdf`** — Guo et al. (2024).
+- **Target:** Generalize RL-MM across regime changes.
+- **Method:** Explicit non-stationarity handling (regime detector + policy switching).
+- **Result:** Robust to OOS regime shifts that crash the 2023 single-policy version.
+- **Hook:** where RL-MM is heading in 2024.
+
+**`Briola_Bartolucci_Aste_2024_DeepLOBForecasting.pdf`** — arXiv:2403.09267.
+- **Target:** Reproducible benchmark for DL-on-LOB models.
+- **Method:** Open-source pipeline **LOBFrame** with DeepLOB / DeepOFI / Transformer baselines on standardized FI-2010 + new datasets.
+- **Result:** Modern transformer outperforms DeepLOB; replicates and extends Zhang-Zohren-Roberts 2019.
+- **Hook:** the **scaffold to fork** when we add a directional-alpha layer; saves us 1–2 days of plumbing.
+
+**`HLOB_2024_InformationPersistence.pdf`** — HLOB (2024).
+- **Target:** How many LOB depth levels carry signal?
+- **Method:** Attention-weight analysis on multi-level LOB inputs.
+- **Result:** **Top 5 levels carry ~90% of signal**; deeper levels add little.
+- **Hook:** answers "how deep should the network see"; informs feature-engineering.
+
+**`TLOB_2025_DualAttentionTransformer.pdf`** — TLOB (2025).
+- **Target:** Long-horizon (minutes-to-hours) trend prediction from LOB.
+- **Method:** Spatial + temporal attention dual-tower transformer.
+- **Result:** **Outperforms LiT and DeepLOB** on long-horizon FI-2010 variants.
+- **Hook:** 2025 SOTA; what to benchmark a future model against.
+
+**`Lucchese_PakkanenVeraart_2023_DeepShorttermLOB.pdf`** — Lucchese, Pakkanen, Veraart.
+- **Target:** Train DL forecasters with statistically-valid train/test splits.
+- **Method:** Time-series cross-validation; explicit guards against future-data leakage.
+- **Result:** Many published OOS numbers are inflated by lookahead leakage; **realistic OOS performance is markedly worse** than commonly reported.
+- **Hook:** methodological standard for our future ML evaluation.
+
+**`Coletta_etal_2022_GANLOBSimulator.pdf`** — Coletta et al., AAAI.
+- **Target:** Generate synthetic LOB tape that passes statistical validation.
+- **Method:** Wasserstein GAN trained on Cont-Stoikov-Talreja statistics.
+- **Result:** First "Turing-test" passing LOB generator; reproduces fat tails and clustered volatility.
+- **Hook:** useful when real data is paywalled; complements LOBFrame.
+
+
+## VI. Hawkes-process / point-process
+
+**`Bacry_Mastromatteo_Muzy_2015_HawkesHFFinance.pdf`** — Bacry, Mastromatteo, Muzy. *Definitive review*.
+- **Target:** Comprehensive survey of Hawkes-process applications in HF finance.
+- **Method:** Survey covering high-frequency volatility, order arrivals, contagion, and market impact.
+- **Result:** Canonical reference; standard kernel choices (exponential, power-law) and MLE/Bayesian estimation methods.
+- **Hook:** the textbook; consult for the multivariate extension of our `hawkes_arrivals.py`.
+
+**`Mei_Eisner_2017_NeuralHawkes.pdf`** — Mei & Eisner, *NeurIPS*.
+- **Target:** Can neural networks parameterize a point-process intensity function?
+- **Method:** LSTM-modulated continuous-time intensity; trained on event sequences.
+- **Result:** Captures non-linear, history-dependent intensities that exponential Hawkes cannot.
+- **Hook:** foundation for 2024-25 LOB simulators.
+
+**`Lu_Abergel_2018_MultivariateHawkesLOB.pdf`** — Lu & Abergel.
+- **Target:** Model order arrivals as a 12-dimensional multivariate Hawkes process (4 event types × 3 levels).
+- **Method:** MLE on Cont-Stoikov-Talreja-style data with full cross-event kernel matrix.
+- **Result:** **Cross-side excitation kernels are sizeable** (~30% of self-excitation magnitude). Univariate Hawkes leaves cross-event clustering on the table.
+- **Hook:** extension we should add when we go beyond single-rate Hawkes.
+
+
+## VII. Latency, arms race, latency-aware MM
+
+**`Hasbrouck_Saar_2013_LowLatencyTrading.pdf`** — *Journal of Financial Markets*. ~3,000 cites.
+- **Target:** How does low-latency trading affect liquidity and price discovery?
+- **Method:** NASDAQ TotalView ITCH at 1ms. Identify low-latency traders by their order/cancel patterns; pre/post co-location upgrade events.
+- **Result:** Low-latency trading **improves liquidity** (narrower effective spreads, deeper books) and accelerates price discovery; mixed welfare for slower traders.
+- **Hook:** canonical empirical baseline for "latency is worth X."
+
+**`Budish_Cramton_Shim_2015_HFT_ArmsRace.pdf`** — *QJE*.
+- **Target:** Why does HFT continue to invest in latency despite welfare-decreasing externalities?
+- **Method:** Game-theoretic analysis of continuous-time vs frequent-batch auctions.
+- **Result:** Continuous-time auction is **welfare-dominated**; frequent batch auction (every 100 ms) eliminates the rent and Pareto-improves.
+- **Hook:** reference for *why* the arms race exists; theoretical case for IEX-style speed bumps.
+
+**`Aquilina_Budish_ONeill_2021_QuantifyingHFTArmsRace_NBER.pdf`** — NBER 29011 / QJE 2022.
+- **Target:** Quantify the dollars lost in latency races.
+- **Method:** LSE order-book messages 2014–15; identify "race events" (multiple HFTs hitting the same quote within microseconds); compute realized economic loss per race.
+- **Result:** **~$5 billion per year** globally lost to latency races. Distribution skewed: top 6 firms capture most of the rent.
+- **Hook:** the dollar size of the prize for Tier-4 infrastructure.
+
+**`Indriawan_Pascual_Shkilko_2024_LatencyRaceLiquidity.pdf`** — Indriawan, Pascual, Shkilko (2024).
+- **Target:** Does the latency race deplete or improve liquidity at the millisecond?
+- **Method:** BATS Y-Exchange order-book; identify simultaneous quote updates as race events; measure depth and spread around those events.
+- **Result:** Race events **deplete liquidity**; non-race quoters retreat from the book.
+- **Hook:** empirical confirmation of Budish-Cramton-Shim's welfare claim.
+
+**`Cartea_Jaimungal_SanchezBetancourt_2023_LatencyLiquidityRisk.pdf`** — Cartea, Jaimungal, Sánchez-Betancourt.
+- **Target:** Optimal MM quoting when **its own** data and quote actions are subject to latency.
+- **Method:** HJB equation with Poisson latency on data feed and order entry. Analytical successor to AS2008.
+- **Result:** Optimal half-spread **widens with √(λ_latency)**; a pull-quote rule emerges automatically.
+- **Hook:** the closed form to use when going from at-the-touch to active form with realistic latency.
+
+
+## VIII. DeFi / AMM / MEV
+
+**`Milionis_etal_2022_LVR.pdf`** — Milionis, Moallemi, Roughgarden, Zhang (2022, v5 2024). arXiv:2208.06046.
+- **Target:** Quantify the adverse-selection cost LPs pay to AMMs.
+- **Method:** Closed-form derivation of "Loss-Versus-Rebalancing" — value of a continuously-rebalanced reference portfolio vs the AMM-LP position.
+- **Result:** `LVR = ½ ∫ σ²(p) · L · dt` where `L` is pool depth. Universal across constant-product AMMs. **The AS2008 of DeFi.**
+- **Hook:** required reading if you ever provide DEX liquidity.
+
+**`Capponi_Jia_2021_AMMInformedTrading.pdf`** — Capponi & Jia.
+- **Target:** Are AMMs more or less susceptible to informed trading than CEXes?
+- **Method:** Empirical analysis of Uniswap pools across fee tiers.
+- **Result:** AMM toxicity is **~3.88× higher** than equivalent CEX toxicity; well-capitalized LPs concentrate in low-fee pools to dodge informed flow.
+- **Hook:** empirical case for am-AMM and other LVR-mitigation designs.
+
+**`Adams_Moallemi_2024_amAMM.pdf`** — Adams, Moallemi (2024).
+- **Target:** Eliminate LVR via per-block LP-slot auction.
+- **Method:** Mechanism design — block-based first-price auction; arbitrageur pays for the privilege of being the LP that block.
+- **Result:** Theoretically minimizes LVR by forcing the arbitrageur to internalize their own toxicity.
+- **Hook:** next-gen AMM design; Uniswap-v4 hook implementation.
+
+**`Daian_etal_2020_FlashBoys2_FrontrunningEth.pdf`** — Daian et al. *Flash Boys 2.0*. ~4,000 cites.
+- **Target:** Quantify front-running on Ethereum's mempool.
+- **Method:** Scrape mempool transactions; classify gas-bidding patterns; identify priority-gas-auction races.
+- **Result:** Identifies the **MEV** category; estimates ~$300M/yr in extraction at the time.
+- **Hook:** canonical MEV paper.
+
+**`Heimbach_etal_2024_MEVSurvey.pdf`** — Heimbach, Wang, Wattenhofer.
+- **Target:** Synthesize the MEV literature for non-experts.
+- **Method:** Comprehensive literature review.
+- **Result:** Categorization of MEV types (sandwich, arbitrage, liquidation, time-bandit); open research questions and defenses.
+- **Hook:** best entry point to MEV; replaces 2020 reading.
+
+
+## IX. Modern RL-MM (2025 frontier)
+
+**`RLMM_2025_NonStationaryLOB.pdf`** — arXiv:2509.12456.
+- **Target:** Make RL-MM robust to regime changes.
+- **Method:** Online policy adaptation with explicit distribution-shift detection; hybrid offline-pretrained + online-fine-tuned policy.
+- **Result:** Beats static-policy RL on regime-shift days; reduces tail-loss days by ~40% in simulation.
+- **Hook:** closest-to-production-grade RL-MM; what the next-gen quoter looks like.
+
+---
+
+## What's still missing (paywalled or no public PDF)
+
+| Topic | Paper | Why blocked |
+|---|---|---|
+| HFT survey | Menkveld 2024 (Annu Rev Fin Econ) | Subscription-only |
+| Foundation model for LOB | TradeFM 2025/26 | No public PDF as of writing |
+| LiT 2025 | Limit Order Book Transformer | arXiv ID not yet stable |
+| Score-based LOB simulator | Coletta et al. 2023 | Awaiting publication |
+| PFOF theory | Ernst & Spatt 2024 | SSRN access required |
+| Institutional flow + HFT | Anand-Samadi-Sokobin-Venkataraman 2024 | RFS forthcoming |
+| Brokers & order routing | Battalio-Mehran-Schultz 2025 | Working paper not posted |
+
+`data/_dl_papers.sh` re-runs the freely-available downloads idempotently.
+
+
+

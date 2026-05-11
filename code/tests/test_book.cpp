@@ -13,7 +13,8 @@ static int passed = 0, failed = 0;
 static void test_book_basic() {
     OrderBook b;
     PriceLevel x{};
-    EXPECT(!b.best_bid(x));
+    // EXPECT(!b.best_bid(x));
+    EXPECT(b.best_bid(x) == false);
     EXPECT(!b.best_ask(x));
 
     b.apply(Side::Bid, 100, 50);
@@ -55,4 +56,9 @@ void run_book_tests() {
     test_book_basic();
     test_top_n();
     std::printf("[order_book] passed=%d failed=%d\n", passed, failed);
+}
+
+int main() {
+    run_book_tests();
+    return 0;
 }
